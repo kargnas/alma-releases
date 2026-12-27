@@ -12,14 +12,17 @@ T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# the fake: lists $T/tags (newest first, as gh does), answers a release's
-# body from $T/body.<tag> and its release-notes.json from $T/json.<tag>
+# the fake: lists the published releases from $T/tags (newest first, as gh
+# does), the repo's git tags from $T/tags and $T/deleted (releases deleted
+# after publishing, whose tags stay), answers a release's body from
+# $T/body.<tag> and its release-notes.json from $T/json.<tag>
 mkdir "$T/bin"
 cat > "$T/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 d="$(dirname "$0")/.."
 case "$1 $2" in
   "release list") cat "$d/tags" ;;
+  "api --paginate") cat "$d/tags" "$d/deleted" ;;
   "release view") [ -f "$d/body.$3" ] && cat "$d/body.$3" || { echo "release not found" >&2; exit 1; } ;;
   "release download")
     tag=$3
@@ -32,6 +35,7 @@ chmod +x "$T/bin/gh"
 export PATH="$T/bin:$PATH"
 R=kargnas/alma-releases
 tags() { printf '%s\n' "$@" > "$T/tags"; }
+: > "$T/deleted"
 
 # no release yet
 : > "$T/tags"
@@ -43,6 +47,13 @@ tags() { printf '%s\n' "$@" > "$T/tags"; }
 tags v0.4.3098.2 v0.4.3098.1
 [ "$(bash "$V" next $R 0.4.3098)" = 0.4.3098.3 ] || fail "next on the same base"
 [ "$(bash "$V" next $R 0.4.3140)" = 0.4.3140.1 ] || fail "next on a higher base"
+
+# a release deleted after publishing keeps its tag, and its number
+tags v0.4.3140.1
+echo v0.4.3140.2 > "$T/deleted"
+[ "$(bash "$V" newest $R)" = v0.4.3140.1 ] || fail "newest is published only"
+[ "$(bash "$V" next $R 0.4.3140)" = 0.4.3140.3 ] || fail "a deleted release's number came back"
+: > "$T/deleted"
 
 # numbers, not text
 tags v0.4.3098.10 v0.4.3098.9 v0.4.999.20

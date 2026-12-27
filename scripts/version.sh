@@ -9,14 +9,17 @@
 #   scripts/version.sh newest REPO      the highest published release
 #   scripts/version.sh next REPO BASE   the version of the next release on
 #                                       BASE, which must come out above
-#                                       every published release
+#                                       every release tag of REPO
 #   scripts/version.sh source REPO      the kargnas/alma commit the highest
 #                                       published release was built from
 #                                       (its notes link it), or nothing
 #                                       when there is no release
 #
-# Drafts and prereleases are left out. A failed read of the releases fails
-# the script: never a guess.
+# newest and source read the published releases, drafts and prereleases
+# left out. next counts the repo's tags instead: a published release that
+# was deleted keeps its tag, so its number is never handed to other builds,
+# which apps that installed it would never take. A draft (a test run) makes
+# no tag. A failed read fails the script: never a guess.
 set -euo pipefail
 
 TAG='^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
@@ -34,6 +37,10 @@ published() {
   gh release list -R "$1" -L 100 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName'
 }
 
+tags() {
+  gh api --paginate "repos/$1/git/matching-refs/tags/v" -q '.[].ref | ltrimstr("refs/tags/")'
+}
+
 # set -e does not reach a function run in $(...), so a failure is returned
 newest() {
   local list
@@ -48,12 +55,12 @@ newest)
 next)
   base=$3
   [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version.sh: $base is not an x.y.z version" >&2; exit 2; }
-  list=$(published "$2")
+  list=$(tags "$2")
   last=$(printf '%s\n' "$list" | ordered | awk -v p="v$base." 'index($0, p) == 1' | tail -1)
   version="$base.$(( ${last##*.} + 1 ))"
   top=$(printf '%s\n' "$list" | ordered | tail -1)
   if [ -n "$top" ] && [ "$(printf '%s\nv%s\n' "$top" "$version" | ordered | tail -1)" != "v$version" ]; then
-    echo "version.sh: v$version would not be above $top, the highest release (did package.json's version go down?)" >&2
+    echo "version.sh: v$version would not be above $top, the highest release tag (did package.json's version go down?)" >&2
     exit 1
   fi
   echo "$version"
