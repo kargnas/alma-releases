@@ -69,6 +69,7 @@ try {
     Get-Content "$t\report.json"
     $rep = Get-Content "$t\report.json" -Raw | ConvertFrom-Json
     if ($p.ExitCode -or -not $rep.ok -or $rep.version -ne $To) { Fail "the installed app is not a working $To" }
+    if ($rep.health.body.versionMismatch) { Fail "the server's parts disagree on the version" }
     Write-Host "PASS: $From -> $To"
 } finally {
     if (Test-Path "$inst\Uninstall.exe") {

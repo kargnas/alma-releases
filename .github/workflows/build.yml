@@ -73,6 +73,15 @@ jobs:
           done
           exit 1
 
+      # The server bundle takes its version from package.json
+      # (scripts/build-server.ts), and the app compares it with its own: a
+      # bundle at the upstream version beside a <base>.<n> app reads as a
+      # stale install, and the app restarts its background server on every
+      # start. yetone/alma bumps package.json for each release; the fork
+      # keeps the upstream version there, so the build takes the release's.
+      - name: Set the version
+        run: node -e 'const fs = require("fs"); const p = JSON.parse(fs.readFileSync("package.json", "utf8")); p.version = process.argv[1]; fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n")' "$VERSION"
+
       - name: Import the Developer ID certificate
         if: inputs.platform == 'mac' && inputs.sign
         env:
@@ -145,6 +154,9 @@ jobs:
           feed=build/package/release/latest-mac.yml
           [ "${{ inputs.platform }}" = mac ] || feed=build/package/release/latest.yml
           grep -qFx "version: $VERSION" "$feed" || { echo "::error::$feed is not at $VERSION"; cat "$feed"; exit 1; }
+          mjs=$(find build/package/app -path '*alma-server/lib/server.mjs' | head -1)
+          got=$(sed -n 's#^// alma-version: ##p' "$mjs" | head -1)
+          [ "$got" = "$VERSION" ] || { echo "::error::$mjs is $got, not $VERSION"; exit 1; }
           if [ "${{ inputs.platform }}" = mac ]; then
             app=$(find build/package/app -maxdepth 2 -name '*.app' -type d | head -1)
             got=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")

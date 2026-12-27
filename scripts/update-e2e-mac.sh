@@ -44,4 +44,5 @@ echo "== $to: --self-test"
 HOME="$t/home" "$app/Contents/MacOS/Alma" --self-test | tee "$t/report.json"
 grep -q '"ok": true' "$t/report.json" || fail "$to does not pass --self-test"
 grep -q "\"version\": \"$to\"" "$t/report.json" || fail "$to reports another version"
+if grep -q '"versionMismatch": true' "$t/report.json"; then fail "the server's parts disagree on the version"; fi
 echo "PASS: $from -> $to"
