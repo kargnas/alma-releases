@@ -1,0 +1,251 @@
+name: Release
+
+# Builds Alma from kargnas/alma for macOS (Apple Silicon) and Windows (x64)
+# and publishes it on this repo's Releases. The app built from kargnas/alma
+# updates from these releases alone.
+#
+# kargnas/alma runs no release workflow, so every 30 minutes the version job
+# looks at its fork branch: when its head is not the commit the newest
+# release here was built from, the run builds it. That takes in every merge,
+# a merge of a yetone/alma release included. A run started by hand builds
+# the ref it is given, and with publish off only checks the build and the
+# upload (a draft, deleted after).
+#
+# A release goes out whole or not at all: both builds must pass, every file
+# must be on the draft at its size, and only then is the draft published.
+# A failed run publishes nothing, so the next scheduled run builds the same
+# commit again. The macOS app is published only signed with the Developer
+# ID and notarized (README: 시크릿).
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'kargnas/alma ref to build'
+        type: string
+        default: fork
+      publish:
+        description: 'Publish the release (off: build and upload a draft, then delete it)'
+        type: boolean
+        default: true
+
+# One run at a time: a run started while another builds would find the same
+# commit unreleased and number it the same. GitHub keeps one run waiting.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  SOURCE: kargnas/alma
+
+jobs:
+  # The commit and version this run builds. With none, every job after it
+  # is skipped and the run ends green.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+      version: ${{ steps.pick.outputs.version }}
+      sign: ${{ steps.pick.outputs.sign }}
+      publish: ${{ steps.pick.outputs.publish }}
+    steps:
+      - name: Checkout alma-releases
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Pick the commit and the version
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || 'fork' }}
+          PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+          HAS_P12: ${{ secrets.MAC_CERTIFICATE_P12 != '' && secrets.MAC_CERTIFICATE_PASSWORD != '' }}
+          HAS_API_KEY: ${{ secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' && secrets.APPLE_APP_SPECIFIC_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+        run: |
+          set -euo pipefail
+          sign=false
+          if [ "$HAS_P12" = true ] && { [ "$HAS_API_KEY" = true ] || [ "$HAS_APPLE_ID" = true ]; }; then
+            sign=true
+          fi
+          if [ "$PUBLISH" = true ] && [ "$sign" = false ]; then
+            why="the Developer ID and notarization secrets are not all set (README: 시크릿), and the macOS app is published only signed and notarized"
+            # A scheduled run before the secrets are set: nothing to do yet.
+            if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+              echo "::warning::Nothing built: $why."
+              exit 0
+            fi
+            echo "::error::Not publishing: $why. Run with publish off for an unsigned test build."
+            exit 1
+          fi
+          sha=$(gh api "repos/$SOURCE/commits/$REF" --jq .sha)
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            last=$(scripts/version.sh source "$GITHUB_REPOSITORY")
+            if [ "$last" = "$sha" ]; then
+              echo "The newest release is built from $SOURCE@$sha: nothing to build."
+              exit 0
+            fi
+          fi
+          base=$(gh api -H 'Accept: application/vnd.github.raw' "repos/$SOURCE/contents/package.json?ref=$sha" | jq -er .version)
+          version=$(scripts/version.sh next "$GITHUB_REPOSITORY" "$base")
+          echo "Building $SOURCE@$sha ($REF) as $version: signed $sign, publish $PUBLISH"
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "sign=$sign"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: version
+    if: needs.version.outputs.version != ''
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      sha: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.version }}
+      platform: mac
+      sign: ${{ needs.version.outputs.sign == 'true' }}
+      artifact: build-mac
+
+  win:
+    needs: version
+    if: needs.version.outputs.version != ''
+    uses: ./.github/workflows/build.yml
+    with:
+      sha: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.version }}
+      platform: win
+      artifact: build-win
+
+  publish:
+    needs: [version, mac, win]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+      SHA: ${{ needs.version.outputs.sha }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: v${{ needs.version.outputs.version }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+    steps:
+      - name: Checkout alma-releases
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Download the builds
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+
+      # A feed is a promise: every file it lists must be here at its size.
+      - name: Check the feeds
+        run: |
+          set -euo pipefail
+          ls -la dist
+          problems=0
+          for feed in latest-mac.yml latest.yml; do
+            [ -f "dist/$feed" ] || { echo "::error::no $feed"; problems=$((problems + 1)); continue; }
+            grep -qFx "version: $VERSION" "dist/$feed" || { echo "::error::$feed is not at $VERSION"; problems=$((problems + 1)); }
+            grep -qFx "product: alma-native" "dist/$feed" || { echo "::error::$feed has no product: alma-native"; problems=$((problems + 1)); }
+            n=0
+            while read -r url size; do
+              n=$((n + 1))
+              got=$(stat -c%s "dist/$url" 2>/dev/null || echo none)
+              [ "$got" = "$size" ] || { echo "::error::$feed lists $url at $size bytes, staged: $got"; problems=$((problems + 1)); }
+            done < <(awk '/^files:/ {f = 1; next} f && /^[^ -]/ {f = 0}
+                          f && /url:/ {sub(/.*url: */, ""); gsub(/'\''/, ""); u = $0}
+                          f && /size:/ {sub(/.*size: */, ""); print u, $0}' "dist/$feed")
+            [ "$n" -gt 0 ] || { echo "::error::$feed lists no files"; problems=$((problems + 1)); }
+            echo "$feed: $n files"
+          done
+          [ "$problems" = 0 ]
+
+      - name: Write the notes
+        run: |
+          scripts/notes.sh "$VERSION" "$SHA" "$R" "$RUNNER_TEMP/notes"
+          cp "$RUNNER_TEMP/notes/release-notes.json" dist/
+
+      # The update dialog shows the notes beside the feed (release-notes.json)
+      # and falls back to the feed's own.
+      - name: Put the notes in the feeds
+        run: |
+          set -euo pipefail
+          for feed in dist/latest-mac.yml dist/latest.yml; do
+            { echo "releaseNotes: |"; sed 's/^/  /' "$RUNNER_TEMP/notes/changes.md"; } >> "$feed"
+          done
+          cat dist/latest-mac.yml
+
+      # A failed run before this one may have left a draft for the tag.
+      - name: Upload a draft
+        run: |
+          set -euo pipefail
+          drop_drafts() {
+            gh api --paginate "repos/$R/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" |
+              while read -r id; do gh api -X DELETE "repos/$R/releases/$id" --silent; done
+          }
+          for try in 1 2 3; do
+            drop_drafts
+            if gh release create "$TAG" dist/* -R "$R" --draft --target main \
+                --title "Alma $VERSION" --notes-file "$RUNNER_TEMP/notes/notes.md"; then
+              exit 0
+            fi
+            [ "$try" = 3 ] && exit 1
+            echo "upload failed (try $try), trying again in $((try * 30))s"
+            sleep $((try * 30))
+          done
+
+      # gh finds a draft by listing releases, which can miss one made a
+      # moment ago: it is looked for again.
+      - name: Check the draft carries every file
+        run: |
+          set -euo pipefail
+          for try in 1 2 3 4 5; do
+            gh release view "$TAG" -R "$R" --json assets > "$RUNNER_TEMP/assets.json" && break
+            [ "$try" = 5 ] && exit 1
+            sleep 10
+          done
+          problems=0
+          for f in dist/*; do
+            name=$(basename "$f")
+            want=$(stat -c%s "$f")
+            got=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .size' "$RUNNER_TEMP/assets.json")
+            [ "$got" = "$want" ] || { echo "::error::the draft has $name at ${got:-no} bytes, staged: $want"; problems=$((problems + 1)); }
+          done
+          echo "$(jq '.assets | length' "$RUNNER_TEMP/assets.json") files on the draft"
+          [ "$problems" = 0 ]
+
+      - name: Publish, or delete the test draft
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" != true ]; then
+            gh release delete "$TAG" -R "$R" --yes
+            echo "Test run: $TAG was built and uploaded as a draft, then deleted."
+            exit 0
+          fi
+          for try in 1 2 3; do
+            gh release edit "$TAG" -R "$R" --draft=false --latest && exit 0
+            [ "$try" = 3 ] && exit 1
+            sleep $((try * 20))
+          done
+
+      # What the installed apps read: the feeds through releases/latest.
+      - name: Check the live feeds
+        if: needs.version.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          for feed in latest-mac.yml latest.yml; do
+            for _ in 1 2 3 4 5 6; do
+              # GitHub can take a moment to move releases/latest
+              got=$(curl -fsSL "https://github.com/$R/releases/latest/download/$feed" | sed -n 's/^version: //p' || true)
+              [ "$got" = "$VERSION" ] && { echo "$feed: $got"; continue 2; }
+              sleep 10
+            done
+            echo "::error::$feed through releases/latest is at ${got:-nothing}, not $VERSION"
+            exit 1
+          done

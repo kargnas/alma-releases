@@ -1,0 +1,180 @@
+name: Build
+
+# One platform of Alma from a kargnas/alma commit, packaged with almapack
+# (desktop-native/cmd/almapack): the app, its installer (dmg on macOS, NSIS
+# .exe on Windows), the update zip, blockmaps and the feed (latest-mac.yml,
+# latest.yml). release.yml and update-e2e.yml both build through this file,
+# so the app the update test runs is built as a release is.
+#
+# With sign, the macOS app and dmg are signed with the Developer ID of
+# MAC_CERTIFICATE_P12 and notarized (APPLE_API_KEY_P8/_ID/APPLE_API_ISSUER,
+# or APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID); without it they
+# are signed ad hoc. The Windows app is never signed.
+
+on:
+  workflow_call:
+    inputs:
+      sha: { required: true, type: string }
+      version: { required: true, type: string }
+      platform: { required: true, type: string } # mac | win
+      sign: { required: false, type: boolean, default: false }
+      artifact: { required: true, type: string }
+
+jobs:
+  build:
+    runs-on: ${{ inputs.platform == 'mac' && 'macos-latest' || 'windows-2025' }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+      # The app updates from this repo's latest release alone: kargnas/alma's
+      # almapack writes this address into app-update.yml by default.
+      FEED: https://github.com/kargnas/alma-releases/releases/latest/download/
+      # The vendor download scripts fall back to the GitHub API when a
+      # github.com release URL fails; the token keeps that off the anonymous
+      # limit.
+      ALMA_DL_TOKEN: ${{ github.token }}
+
+    steps:
+      # CRLF from core.autocrlf would reach scripts and assets almapack bundles.
+      - name: Check out with LF line ends
+        if: inputs.platform == 'win'
+        run: git config --global core.autocrlf false
+
+      - name: Checkout kargnas/alma
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          repository: kargnas/alma
+          ref: ${{ inputs.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: 24
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: desktop-native/go.mod
+          cache-dependency-path: desktop-native/go.sum
+
+      # GitHub release downloads and nodejs.org headers fail now and then
+      - name: Install dependencies
+        run: |
+          for i in 1 2 3 4 5; do
+            pnpm install --frozen-lockfile && exit 0
+            echo "pnpm install failed (try $i), trying again in $((i * 30))s"
+            sleep $((i * 30))
+          done
+          exit 1
+
+      - name: Import the Developer ID certificate
+        if: inputs.platform == 'mac' && inputs.sign
+        env:
+          CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN=$RUNNER_TEMP/app-signing.keychain-db
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
+          id=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -nE 's/.*"(Developer ID Application: [^"]*)".*/\1/p' | head -1)
+          [ -n "$id" ] || { echo "::error::MAC_CERTIFICATE_P12 holds no Developer ID Application identity"; exit 1; }
+          echo "ALMA_MAC_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+
+      # notarytool takes the App Store Connect key as a file
+      - name: Notarization key
+        if: inputs.platform == 'mac' && inputs.sign
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -n "$APPLE_API_KEY_P8" ]; then
+            (umask 077; printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8")
+            echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+          fi
+
+      # -require-signing is not passed: it also requires upstream's PostHog
+      # key, which the fork does not ship. With ALMA_MAC_SIGN_IDENTITY set,
+      # almapack refuses to start without notarization credentials, and the
+      # step below checks the signature and the notarization ticket.
+      - name: Package
+        env:
+          NODE_OPTIONS: --max_old_space_size=8192
+          APPLE_API_KEY_ID: ${{ inputs.platform == 'mac' && inputs.sign && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ inputs.platform == 'mac' && inputs.sign && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_ID: ${{ inputs.platform == 'mac' && inputs.sign && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ inputs.platform == 'mac' && inputs.sign && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ inputs.platform == 'mac' && inputs.sign && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.platform }}" = mac ]; then
+            args=(-target darwin/arm64 -dmg)
+          else
+            args=(-target windows/amd64)
+          fi
+          cd desktop-native
+          go run ./cmd/almapack "${args[@]}" -version "$VERSION" -vendor fetch -rebuild-server \
+            -node "$(node -p 'process.execPath')" -self-test
+
+      - name: Verify the release folder
+        working-directory: desktop-native
+        run: go run ./cmd/almapack -verify build/package/release
+
+      # The app must update from this repo's releases and nowhere else.
+      - name: Check the update feed and the version
+        working-directory: desktop-native
+        run: |
+          set -euo pipefail
+          conf=$(find build/package/app -name app-update.yml | head -1)
+          [ -n "$conf" ] || { echo "::error::the app has no app-update.yml: it would never update"; exit 1; }
+          cat "$conf"
+          url=$(sed -nE "s/^url: *'?([^']*)'?$/\1/p" "$conf")
+          [ "$url" = "$FEED" ] || { echo "::error::the app updates from $url, not $FEED"; exit 1; }
+          feed=build/package/release/latest-mac.yml
+          [ "${{ inputs.platform }}" = mac ] || feed=build/package/release/latest.yml
+          grep -qFx "version: $VERSION" "$feed" || { echo "::error::$feed is not at $VERSION"; cat "$feed"; exit 1; }
+          if [ "${{ inputs.platform }}" = mac ]; then
+            app=$(find build/package/app -maxdepth 2 -name '*.app' -type d | head -1)
+            got=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+            [ "$got" = "$VERSION" ] || { echo "::error::$app is $got, not $VERSION"; exit 1; }
+          fi
+
+      - name: Check the signature and notarization
+        if: inputs.platform == 'mac' && inputs.sign
+        working-directory: desktop-native
+        run: |
+          set -euo pipefail
+          app=$(find build/package/app -maxdepth 2 -name '*.app' -type d | head -1)
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=4 "$app" 2>&1 | grep -E '^(Authority|TeamIdentifier|Identifier)='
+          spctl -a -vvv -t exec "$app"
+          xcrun stapler validate "$app"
+          for d in build/package/release/*.dmg; do
+            xcrun stapler validate "$d"
+            spctl -a -vvv -t open --context context:primary-signature "$d"
+          done
+
+      - name: Remove the signing keychain and key
+        if: always() && inputs.platform == 'mac' && inputs.sign
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8"
+
+      - name: Upload the release folder
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ inputs.artifact }}
+          path: desktop-native/build/package/release/*
+          if-no-files-found: error

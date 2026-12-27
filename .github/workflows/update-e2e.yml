@@ -1,0 +1,190 @@
+name: Update test
+
+# Installs a release-built Alma in a temporary folder on a macOS and a
+# Windows runner and has it find a higher version, download it and replace
+# itself with the app's own updater (scripts/update-e2e-mac.sh,
+# scripts/update-e2e-win.ps1), then checks the new version runs.
+#
+#   from empty: builds kargnas/alma <ref> twice through build.yml, as
+#   <base>.0 and as the version the next release would get, and serves the
+#   second build on 127.0.0.1. Nothing is published.
+#   from set (a published release, such as 0.4.3098.1): installs that
+#   release and updates it from this repo's live feed (releases/latest).
+#
+# Builds are signed and notarized as a release is when the secrets are set.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'kargnas/alma ref to build (when from is empty)'
+        type: string
+        default: fork
+      from:
+        description: 'A published release to update from (empty: two fresh builds, served locally)'
+        type: string
+        default: ''
+
+env:
+  SOURCE: kargnas/alma
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      from: ${{ steps.plan.outputs.from }}
+      to: ${{ steps.plan.outputs.to }}
+      sign: ${{ steps.plan.outputs.sign }}
+    steps:
+      - name: Checkout alma-releases
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+          FROM: ${{ inputs.from }}
+          HAS_P12: ${{ secrets.MAC_CERTIFICATE_P12 != '' && secrets.MAC_CERTIFICATE_PASSWORD != '' }}
+          HAS_API_KEY: ${{ secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' && secrets.APPLE_APP_SPECIFIC_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$FROM" ]; then
+            gh release view "v$FROM" -R "$GITHUB_REPOSITORY" --json tagName > /dev/null
+            to=$(scripts/version.sh newest "$GITHUB_REPOSITORY")
+            to=${to#v}
+            if [ "$to" = "$FROM" ] || [ "$(printf '%s\n%s\n' "$FROM" "$to" | sort -V | tail -1)" != "$to" ]; then
+              echo "::error::no published release is above $FROM (the newest is $to)"
+              exit 1
+            fi
+            echo "Updating the published $FROM from the live feed, which offers $to"
+            { echo "from=$FROM"; echo "to=$to"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sign=false
+          if [ "$HAS_P12" = true ] && { [ "$HAS_API_KEY" = true ] || [ "$HAS_APPLE_ID" = true ]; }; then
+            sign=true
+          fi
+          sha=$(gh api "repos/$SOURCE/commits/$REF" --jq .sha)
+          base=$(gh api -H 'Accept: application/vnd.github.raw' "repos/$SOURCE/contents/package.json?ref=$sha" | jq -er .version)
+          to=$(scripts/version.sh next "$GITHUB_REPOSITORY" "$base")
+          echo "Building $SOURCE@$sha ($REF) as $base.0 and $to, signed $sign"
+          { echo "sha=$sha"; echo "from=$base.0"; echo "to=$to"; echo "sign=$sign"; } >> "$GITHUB_OUTPUT"
+
+  build-from-mac:
+    needs: plan
+    if: inputs.from == ''
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      version: ${{ needs.plan.outputs.from }}
+      platform: mac
+      sign: ${{ needs.plan.outputs.sign == 'true' }}
+      artifact: e2e-from-mac
+
+  build-to-mac:
+    needs: plan
+    if: inputs.from == ''
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      version: ${{ needs.plan.outputs.to }}
+      platform: mac
+      sign: ${{ needs.plan.outputs.sign == 'true' }}
+      artifact: e2e-to-mac
+
+  build-from-win:
+    needs: plan
+    if: inputs.from == ''
+    uses: ./.github/workflows/build.yml
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      version: ${{ needs.plan.outputs.from }}
+      platform: win
+      artifact: e2e-from-win
+
+  build-to-win:
+    needs: plan
+    if: inputs.from == ''
+    uses: ./.github/workflows/build.yml
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      version: ${{ needs.plan.outputs.to }}
+      platform: win
+      artifact: e2e-to-win
+
+  mac:
+    needs: [plan, build-from-mac, build-to-mac]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.from != '' || (needs.build-from-mac.result == 'success' && needs.build-to-mac.result == 'success')) }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FROM: ${{ needs.plan.outputs.from }}
+      TO: ${{ needs.plan.outputs.to }}
+      LIVE: ${{ inputs.from != '' }}
+    steps:
+      - name: Checkout alma-releases
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Download the builds
+        if: inputs.from == ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with: { pattern: e2e-*-mac, path: builds }
+
+      - name: Update
+        run: |
+          set -euo pipefail
+          if [ "$LIVE" = true ]; then
+            gh release download "v$FROM" -R "$GITHUB_REPOSITORY" -p "alma-$FROM-mac-arm64.zip" -D "$RUNNER_TEMP/from"
+            scripts/update-e2e-mac.sh "$RUNNER_TEMP/from" "$FROM" "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/" "$TO"
+            exit 0
+          fi
+          port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+          python3 -m http.server --bind 127.0.0.1 "$port" --directory builds/e2e-to-mac > "$RUNNER_TEMP/http.log" 2>&1 &
+          sleep 1
+          scripts/update-e2e-mac.sh builds/e2e-from-mac "$FROM" "http://127.0.0.1:$port/" "$TO"
+          echo "== requests:"; cat "$RUNNER_TEMP/http.log"
+
+  win:
+    needs: [plan, build-from-win, build-to-win]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.from != '' || (needs.build-from-win.result == 'success' && needs.build-to-win.result == 'success')) }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FROM: ${{ needs.plan.outputs.from }}
+      TO: ${{ needs.plan.outputs.to }}
+      LIVE: ${{ inputs.from != '' }}
+    steps:
+      - name: Checkout alma-releases
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Download the builds
+        if: inputs.from == ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with: { pattern: e2e-*-win, path: builds }
+
+      - name: Update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:LIVE -eq 'true') {
+            gh release download "v$env:FROM" -R $env:GITHUB_REPOSITORY -p "alma-$env:FROM-win-x64.exe" -D "$env:RUNNER_TEMP\from"
+            if ($LASTEXITCODE) { throw 'download failed' }
+            ./scripts/update-e2e-win.ps1 -Dir "$env:RUNNER_TEMP\from" -From $env:FROM -Feed "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/" -To $env:TO
+            exit 0
+          }
+          $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
+          $server = Start-Process python -ArgumentList "-m http.server --bind 127.0.0.1 $port --directory builds\e2e-to-win" -PassThru -WindowStyle Hidden -RedirectStandardError "$env:RUNNER_TEMP\http.log"
+          Start-Sleep 2
+          try {
+            ./scripts/update-e2e-win.ps1 -Dir builds\e2e-from-win -From $env:FROM -Feed "http://127.0.0.1:$port/" -To $env:TO
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            Write-Host '== requests:'; Get-Content "$env:RUNNER_TEMP\http.log" -ErrorAction SilentlyContinue
+          }
