@@ -37,6 +37,11 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# The builds run third-party install scripts (pnpm install): their token
+# only reads. The publish job alone may write the release.
+permissions:
+  contents: read
+
 env:
   SOURCE: kargnas/alma
 
