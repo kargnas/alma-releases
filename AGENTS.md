@@ -14,4 +14,5 @@ This repo builds kargnas/alma (a fork of yetone/alma) and publishes it on its Re
 ## Checks
 
 - After changing `scripts/version.sh` or `scripts/notes.sh`, run `scripts/version-test.sh`.
+- After changing `scripts/certificate.sh`, run `scripts/certificate-test.sh` with OpenSSL 3 on PATH.
 - After changing a workflow or a script, run `actionlint` and `shellcheck scripts/*.sh`.

@@ -1,0 +1,27 @@
+name: Certificate
+
+# Every Monday: fails when the Developer ID certificate of the macOS app ends
+# within 30 days (scripts/certificate.sh). It fails rather than warns because
+# GitHub sends a notice for a failed scheduled run and none for a warning in
+# a green one. Releases do not wait for it.
+
+on:
+  schedule:
+    - cron: '23 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout alma-releases
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Check the certificate's end date
+        env:
+          CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+        run: scripts/certificate.sh 30

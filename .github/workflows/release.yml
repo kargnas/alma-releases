@@ -102,6 +102,15 @@ jobs:
             echo "publish=$PUBLISH"
           } >> "$GITHUB_OUTPUT"
 
+      # In seconds, not after the build: an ended certificate, or one of
+      # another team, whose release every installed app would refuse.
+      - name: Check the signing certificate
+        if: steps.pick.outputs.sign == 'true'
+        env:
+          CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+        run: scripts/certificate.sh 0
+
   mac:
     needs: version
     if: needs.version.outputs.version != ''

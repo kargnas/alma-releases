@@ -66,6 +66,25 @@ GitHub는 공개 저장소에 60일 동안 활동이 없으면 예약 워크플�
 
 kargnas/magpie-releases와 이름이 같으므로 같은 값을 넣으면 됩니다. 인증서는 지금 설치된 앱과 같은 팀이어야 합니다. 팀이 다르면 설치된 앱이 업데이트를 거절합니다. `GITHUB_TOKEN`은 GitHub가 자동으로 줍니다.
 
+### 인증서 바꾸기
+
+`.github/workflows/certificate.yml`이 매주 월요일에 `MAC_CERTIFICATE_P12`의 만료일을 봅니다. 30일 안에 끝나면 일부러 실패합니다. GitHub는 예약 실행이 실패해야 알림을 보내기 때문입니다. 지금 인증서의 만료일은 이 워크플로의 로그에 나옵니다. Release 워크플로도 빌드하기 전에 인증서가 끝났거나 다른 팀의 것이면 실패합니다.
+
+인증서가 끝나도 이미 나온 릴리스는 그대로 설치되고 실행됩니다. 앱에 서명할 때 타임스탬프를 받고 공증하기 때문입니다([Apple의 안내](https://developer.apple.com/news/?id=w4atic4c)). 새 릴리스만 만들지 못합니다. 같은 팀의 새 인증서로 바꾸면 설치된 앱은 업데이트를 계속 받습니다. 앱은 인증서가 아니라 팀을 비교하고, macOS가 앱을 알아보는 조건에도 팀만 들어 있습니다.
+
+1. [Certificates, Identifiers & Profiles](https://developer.apple.com/account/resources)에서 같은 팀으로 **Developer ID Application** 인증서를 새로 만듭니다. Account Holder만 만들 수 있습니다. 중간 인증서를 고르라고 하면 **G2 Sub-CA**를 고릅니다. 이전 Sub-CA는 2027-02-01에 끝나므로, 그것으로 만든 인증서도 그날 끝납니다. G2 인증서는 1년마다 다시 만들어야 합니다.
+2. 키체인 접근에서 새 인증서와 개인 키만 .p12로 내보냅니다. 이전 인증서와 이름이 같으므로 만료일을 보고 고릅니다.
+3. 시크릿 두 개를 바꿉니다. 공증 키는 그대로 둡니다.
+
+   ```sh
+   base64 -i DeveloperID.p12 | gh secret set MAC_CERTIFICATE_P12 -R kargnas/alma-releases
+   gh secret set MAC_CERTIFICATE_PASSWORD -R kargnas/alma-releases
+   ```
+
+4. Actions → Certificate → Run workflow가 성공하고 로그에 새 만료일이 나오는지 봅니다.
+
+이전 인증서를 폐기(revoke)하지 마세요. 폐기하면 그 인증서로 서명한 릴리스를 새로 설치할 수 없습니다. 만료되게 두면 됩니다.
+
 ## 업데이트 시험
 
 `.github/workflows/update-e2e.yml`은 릴리스와 같은 방식으로 빌드한 앱을 맥과 윈도우 러너의 임시 폴더에 설치하고, 앱이 높은 버전을 찾아 받아서 스스로 바뀌는지 확인합니다. 앱의 데이터도 임시 폴더에 둡니다.
@@ -78,5 +97,7 @@ kargnas/magpie-releases와 이름이 같으므로 같은 값을 넣으면 됩니
 - `scripts/version.sh`: 릴리스 번호, 가장 높은 릴리스, 그 릴리스를 만든 커밋
 - `scripts/notes.sh`: 릴리스 본문, 피드에 넣을 바뀐 내용, `release-notes.json`
 - `scripts/update-e2e-mac.sh`, `scripts/update-e2e-win.ps1`: 업데이트 시험
+- `scripts/certificate.sh`: 서명 인증서의 종류, 팀, 만료일
 
 `scripts/version-test.sh`는 가짜 `gh`와 로컬 git 저장소로 `version.sh`와 `notes.sh`를 확인합니다. 네트워크에 접속하지 않습니다.
+`scripts/certificate-test.sh`는 임시로 만든 인증서로 `certificate.sh`를 확인합니다. OpenSSL 3이 필요합니다.
